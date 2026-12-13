@@ -57,12 +57,6 @@ type ListOptions struct {
 }
 
 func List(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts ListOptions) error {
-	log := logctx.From(ctx)
-
-	// align output
-	runewidth.EastAsianWidth = false
-	runewidth.DefaultCondition.EastAsianWidth = false
-
 	// output available fields
 	if opts.Filter == "-" {
 		fg := texpr.NewFieldsGetter(nil)
@@ -74,10 +68,44 @@ func List(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Lis
 		fmt.Print(fg.Sprint(fields, true))
 		return nil
 	}
-	// compile filter
-	filter, err := expr.Compile(opts.Filter, expr.AsBool())
+
+	result, err := ListDialogs(ctx, c, kvd, opts.Filter)
 	if err != nil {
-		return fmt.Errorf("failed to compile filter: %w", err)
+		return err
+	}
+
+	switch opts.Output {
+	case ListOutputTable:
+		printTable(result)
+	case ListOutputJson:
+		bytes, err := json.MarshalIndent(result, "", "\t")
+		if err != nil {
+			return fmt.Errorf("marshal json: %w", err)
+		}
+
+		fmt.Println(string(bytes))
+	default:
+		return fmt.Errorf("unknown output: %s", opts.Output)
+	}
+
+	return nil
+}
+
+// ListDialogs fetches and filters all dialogs for the current account.
+func ListDialogs(ctx context.Context, c *telegram.Client, kvd storage.Storage, filterStr string) ([]*Dialog, error) {
+	log := logctx.From(ctx)
+
+	// align output
+	runewidth.EastAsianWidth = false
+	runewidth.DefaultCondition.EastAsianWidth = false
+
+	if filterStr == "" {
+		filterStr = "true"
+	}
+	// compile filter
+	filter, err := expr.Compile(filterStr, expr.AsBool())
+	if err != nil {
+		return nil, fmt.Errorf("failed to compile filter: %w", err)
 	}
 
 	// Manually iterate through dialogs to handle errors gracefully
@@ -92,7 +120,7 @@ func List(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Lis
 
 	blocked, err := tutil.GetBlockedDialogs(ctx, c.API())
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	manager := peers.Options{Storage: storage.NewPeers(kvd)}.Build(c.API())
@@ -128,7 +156,7 @@ func List(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Lis
 		// filter
 		b, err := texpr.Run(filter, r)
 		if err != nil {
-			return fmt.Errorf("failed to run filter: %w", err)
+			return nil, fmt.Errorf("failed to run filter: %w", err)
 		}
 		if !b.(bool) {
 			continue
@@ -137,21 +165,7 @@ func List(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Lis
 		result = append(result, r)
 	}
 
-	switch opts.Output {
-	case ListOutputTable:
-		printTable(result)
-	case ListOutputJson:
-		bytes, err := json.MarshalIndent(result, "", "\t")
-		if err != nil {
-			return fmt.Errorf("marshal json: %w", err)
-		}
-
-		fmt.Println(string(bytes))
-	default:
-		return fmt.Errorf("unknown output: %s", opts.Output)
-	}
-
-	return nil
+	return result, nil
 }
 
 func printTable(result []*Dialog) {

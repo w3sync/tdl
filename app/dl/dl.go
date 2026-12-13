@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/AlecAivazis/survey/v2"
 	"github.com/fatih/color"
@@ -45,6 +46,20 @@ type Options struct {
 	// serve
 	Serve bool
 	Port  int
+
+	// optional overrides for programmatic/daemon callers (0/nil = use viper defaults)
+	Threads  int
+	Limit    int
+	PoolSize int
+	Delay    time.Duration
+	Observer ProgressObserver
+}
+
+type ProgressObserver interface {
+	OnTotal(total int)
+	OnAdd(id int, name string, size int64)
+	OnProgress(id int, downloaded, total int64)
+	OnDone(id int, name string, err error)
 }
 
 type parser struct {
@@ -53,8 +68,12 @@ type parser struct {
 }
 
 func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Options) (rerr error) {
+	poolSize := opts.PoolSize
+	if poolSize <= 0 {
+		poolSize = viper.GetInt(consts.FlagPoolSize)
+	}
 	pool := dcpool.NewPool(c,
-		int64(viper.GetInt(consts.FlagPoolSize)),
+		int64(poolSize),
 		tclient.NewDefaultMiddlewares(ctx, viper.GetDuration(consts.FlagReconnectTimeout))...)
 	defer multierr.AppendInvoke(&rerr, multierr.Close(pool))
 
@@ -75,7 +94,11 @@ func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Opti
 
 	manager := peers.Options{Storage: storage.NewPeers(kvd)}.Build(pool.Default(ctx))
 
-	it, err := newIter(pool, manager, dialogs, opts, viper.GetDuration(consts.FlagDelay))
+	delay := opts.Delay
+	if delay == 0 {
+		delay = viper.GetDuration(consts.FlagDelay)
+	}
+	it, err := newIter(pool, manager, dialogs, opts, delay)
 	if err != nil {
 		return err
 	}
@@ -97,19 +120,31 @@ func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Opti
 		}
 	}()
 
+	if opts.Observer != nil {
+		opts.Observer.OnTotal(it.Total())
+	}
+
 	dlProgress := prog.New(utils.Byte.FormatBinaryBytes)
 	dlProgress.SetNumTrackersExpected(it.Total())
 	if !viper.GetBool(consts.FlagDisableProgressPS) {
 		prog.EnablePS(ctx, dlProgress)
 	}
 
+	threads := opts.Threads
+	if threads <= 0 {
+		threads = viper.GetInt(consts.FlagThreads)
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = viper.GetInt(consts.FlagLimit)
+	}
+
 	options := downloader.Options{
 		Pool:     pool,
-		Threads:  viper.GetInt(consts.FlagThreads),
+		Threads:  threads,
 		Iter:     it,
 		Progress: newProgress(dlProgress, it, opts),
 	}
-	limit := viper.GetInt(consts.FlagLimit)
 
 	logctx.From(ctx).Info("Start download",
 		zap.String("dir", opts.Dir),

@@ -38,12 +38,20 @@ func newProgress(p pw.Writer, it *iter, opts Options) *progress {
 }
 
 func (p *progress) OnAdd(elem downloader.Elem) {
+	e := elem.(*iterElem)
 	tracker := prog.AppendTracker(p.pw, utils.Byte.FormatBinaryBytes, p.processMessage(elem), elem.File().Size())
-	p.trackers.Store(elem.(*iterElem).id, tracker)
+	p.trackers.Store(e.id, tracker)
+	if p.opts.Observer != nil {
+		p.opts.Observer.OnAdd(e.id, e.file.Name, elem.File().Size())
+	}
 }
 
 func (p *progress) OnDownload(elem downloader.Elem, state downloader.ProgressState) {
-	tracker, ok := p.trackers.Load(elem.(*iterElem).id)
+	e := elem.(*iterElem)
+	if p.opts.Observer != nil {
+		p.opts.Observer.OnProgress(e.id, state.Downloaded, state.Total)
+	}
+	tracker, ok := p.trackers.Load(e.id)
 	if !ok {
 		return
 	}
@@ -68,6 +76,9 @@ func (p *progress) OnDone(elem downloader.Elem, err error) {
 	}
 
 	if err != nil {
+		if p.opts.Observer != nil {
+			p.opts.Observer.OnDone(e.id, e.file.Name, err)
+		}
 		if !errors.Is(err, context.Canceled) { // don't report user cancel
 			p.fail(t, elem, errors.Wrap(err, "progress"))
 		}
@@ -78,8 +89,14 @@ func (p *progress) OnDone(elem downloader.Elem, err error) {
 	p.it.Finish(e.logicalPos)
 
 	if err := p.donePost(e); err != nil {
+		if p.opts.Observer != nil {
+			p.opts.Observer.OnDone(e.id, e.file.Name, err)
+		}
 		p.fail(t, elem, errors.Wrap(err, "post file"))
 		return
+	}
+	if p.opts.Observer != nil {
+		p.opts.Observer.OnDone(e.id, e.file.Name, nil)
 	}
 }
 

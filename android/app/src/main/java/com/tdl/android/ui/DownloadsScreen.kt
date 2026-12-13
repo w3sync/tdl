@@ -1,5 +1,9 @@
 package com.tdl.android.ui
 
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -10,10 +14,12 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.tdl.android.model.DownloadJob
+import java.io.File
 
 @Composable
 fun DownloadsScreen(
@@ -102,6 +108,34 @@ fun DownloadsScreen(
     }
 
     if (showAddDialog) {
+        val context = LocalContext.current
+        val jsonPicker = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.OpenDocument()
+        ) { uri: Uri? ->
+            uri ?: return@rememberLauncherForActivityResult
+            runCatching {
+                val importsDir = File(context.filesDir, ".tdl/imports").apply { mkdirs() }
+                var fileName = "import-${System.currentTimeMillis()}.json"
+                context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0 && cursor.moveToFirst()) {
+                        fileName = cursor.getString(idx).ifBlank { fileName }
+                    }
+                }
+                val dest = File(importsDir, fileName)
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    dest.outputStream().use { output -> input.copyTo(output) }
+                }
+                val existing = vm.downloadFileInput.lines().map { it.trim() }.filter { it.isNotBlank() }
+                vm.downloadFileInput = (existing + dest.absolutePath).distinct().joinToString("\n")
+                if (vm.downloadTitleInput.isBlank()) {
+                    vm.downloadTitleInput = fileName
+                }
+            }.onFailure {
+                vm.downloadError = "Failed to read JSON file: ${it.message}"
+            }
+        }
+
         AlertDialog(
             onDismissRequest = { showAddDialog = false },
             title = { Text("New Download") },
@@ -123,14 +157,28 @@ fun DownloadsScreen(
                         maxLines = 4,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    OutlinedTextField(
-                        value = vm.downloadFileInput,
-                        onValueChange = { vm.downloadFileInput = it },
-                        label = { Text("Exported JSON File Path (optional)") },
-                        placeholder = { Text("${vm.settings.dir}/tdl-export.json") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = vm.downloadFileInput,
+                            onValueChange = { vm.downloadFileInput = it },
+                            label = { Text("Exported JSON File(s)") },
+                            placeholder = { Text("${vm.settings.dir}/tdl-export.json") },
+                            minLines = 1,
+                            maxLines = 3,
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilledTonalButton(
+                            onClick = { jsonPicker.launch(arrayOf("application/json", "text/plain", "*/*")) }
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = "Pick JSON", modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Pick")
+                        }
+                    }
                     vm.downloadError?.let {
                         Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                     }

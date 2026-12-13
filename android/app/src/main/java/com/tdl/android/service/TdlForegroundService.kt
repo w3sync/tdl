@@ -88,12 +88,28 @@ class TdlForegroundService : Service() {
 
     private suspend fun runDaemonLoop() {
         while (scope.isActive) {
+            // If an orphaned daemon is already running from a previous process, ask it to shut down cleanly
+            // so BoltDB lock and port 18765 are released.
+            if (api.health()) {
+                appendLog("Existing daemon detected, requesting graceful restart...")
+                api.shutdown()
+                delay(600)
+                if (api.health()) {
+                    appendLog("Existing daemon still healthy; monitoring it.")
+                    while (scope.isActive && api.health()) {
+                        delay(2000)
+                    }
+                    continue
+                }
+            }
+
             val bin = BootstrapManager.resolveBinaryFile(this@TdlForegroundService)
             if (bin == null) {
                 appendLog("ERROR: tdl binary not found")
                 delay(3000)
                 continue
             }
+            var proc: Process? = null
             try {
                 appendLog("Starting ${bin.name} daemon...")
                 val pb = ProcessBuilder(bin.absolutePath, "daemon", "--addr", "127.0.0.1:18765")
@@ -101,7 +117,7 @@ class TdlForegroundService : Service() {
                 pb.environment()["TDL_HOME"] = filesDir.absolutePath
                 pb.environment()["HOME"] = filesDir.absolutePath
                 pb.redirectErrorStream(true)
-                val proc = pb.start()
+                proc = pb.start()
                 daemonProcess = proc
 
                 proc.inputStream.bufferedReader().useLines { lines ->
@@ -113,8 +129,11 @@ class TdlForegroundService : Service() {
                 appendLog("Daemon exited with code $code")
             } catch (t: Throwable) {
                 appendLog("Daemon error: ${t.message}")
+            } finally {
+                runCatching { proc?.destroyForcibly() }
+                if (daemonProcess === proc) daemonProcess = null
             }
-            delay(2000)
+            delay(1500)
         }
     }
 
@@ -201,7 +220,10 @@ class TdlForegroundService : Service() {
 
     override fun onDestroy() {
         _isRunning.value = false
-        daemonProcess?.destroy()
+        val proc = daemonProcess
+        daemonProcess = null
+        runCatching { proc?.destroy() }
+        runCatching { proc?.destroyForcibly() }
         runCatching { wakeLock?.release() }
         runCatching { wifiLock?.release() }
         scope.cancel()

@@ -17,6 +17,9 @@ import (
 )
 
 func Run(ctx context.Context, addr string) error {
+	ctx, cancelDaemon := context.WithCancel(ctx)
+	defer cancelDaemon()
+
 	logger := logctx.From(ctx)
 	mgr := NewManager(ctx, kv.From(ctx), logger)
 
@@ -32,6 +35,14 @@ func Run(ctx context.Context, addr string) error {
 			"pid":     os.Getpid(),
 		})
 	}).Methods(http.MethodGet)
+
+	api.HandleFunc("/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			cancelDaemon()
+		}()
+	}).Methods(http.MethodPost)
 
 	// Settings
 	api.HandleFunc("/settings", func(w http.ResponseWriter, r *http.Request) {

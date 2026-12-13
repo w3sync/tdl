@@ -52,6 +52,10 @@ class TdlApiClient(
         request("GET", "/health").optBoolean("ok", false)
     }.getOrDefault(false)
 
+    suspend fun shutdown(): Boolean = runCatching {
+        request("POST", "/shutdown").optBoolean("ok", false)
+    }.getOrDefault(false)
+
     suspend fun getSettings(): AppSettings {
         val o = request("GET", "/settings")
         return AppSettings(

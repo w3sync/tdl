@@ -36,7 +36,10 @@ object BootstrapManager {
     }
 
     suspend fun initialize(context: Context, api: TdlApiClient, forceCheck: Boolean = false) {
-        if (_state.value.ready && !forceCheck) return
+        if (_state.value.ready && !forceCheck && api.health()) {
+            TdlForegroundService.start(context)
+            return
+        }
 
         val items = mutableListOf(
             BootstrapItem("Workspace & Storage", "Initialize .tdl data & download directories", "pending"),

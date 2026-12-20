@@ -4,18 +4,16 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Outer subtle ring -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M54,20a34,34 0 1,0 0,68a34,34 0 1,0 0,-68z"
-        android:strokeWidth="2.5"
-        android:strokeColor="#40FFFFFF" />
-    <!-- Download arrow + paper plane accent -->
+    <!-- Upper high-speed chevron -->
     <path
         android:fillColor="#FFFFFFFF"
-        android:pathData="M54,28c2.2,0 4,1.8 4,4v22.3l8.6,-8.6c1.6,-1.6 4.1,-1.6 5.7,0s1.6,4.1 0,5.7l-15.5,15.5c-1.6,1.6 -4.1,1.6 -5.7,0L35.7,51.4c-1.6,-1.6 -1.6,-4.1 0,-5.7s4.1,-1.6 5.7,0l8.6,8.6V32c0,-2.2 1.8,-4 4,-4z" />
-    <!-- Base tray -->
+        android:pathData="M54,26L34,44c-1.8,1.6 -0.7,4.6 1.8,4.6h8.2V56h20v-7.4h8.2c2.5,0 3.6,-3 1.8,-4.6L54,26z" />
+    <!-- Lower fast-download prism (rotated down) -->
     <path
-        android:fillColor="#FF38BDF8"
-        android:pathData="M34,74h40c2.2,0 4,1.8 4,4s-1.8,4 -4,4H34c-2.2,0 -4,-1.8 -4,-4s1.8,-4 4,-4z" />
+        android:fillColor="#FF5EEAD4"
+        android:pathData="M37,51.5L54,67.5L71,51.5c1.6,-1.5 4.2,-0.4 4.2,1.8v2.2c0,1.2 -0.5,2.4 -1.4,3.2L57.2,74.2c-1.8,1.7 -4.6,1.7 -6.4,0L34.2,58.7c-0.9,-0.8 -1.4,-2 -1.4,-3.2v-2.2c0,-2.2 2.6,-3.3 4.2,-1.8z" />
+    <!-- Precision dock bar -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M35,77h38c2.2,0 4,1.8 4,4s-1.8,4 -4,4H35c-2.2,0 -4,-1.8 -4,-4s1.8,-4 4,-4z" />
 </vector>

@@ -13,9 +13,21 @@
                 android:startX="0"
                 android:startY="0"
                 android:type="linear">
-                <item android:color="#FF0F172A" android:offset="0.0" />
-                <item android:color="#FF0284C7" android:offset="1.0" />
+                <item android:color="#FF081C2C" android:offset="0.0" />
+                <item android:color="#FF0B3B4F" android:offset="0.55" />
+                <item android:color="#FF0F766E" android:offset="1.0" />
             </gradient>
         </aapt:attr>
     </path>
+    <!-- Subtle speed arcs -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,14a40,40 0 1,1 -0.01,0"
+        android:strokeWidth="1.5"
+        android:strokeColor="#225EEAD4" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,23a31,31 0 1,1 -0.01,0"
+        android:strokeWidth="1"
+        android:strokeColor="#18FFFFFF" />
 </vector>

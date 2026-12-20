@@ -8,14 +8,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.tdl.android.model.AppSettings
-import com.tdl.android.model.AuthSessionState
-import com.tdl.android.model.AuthStatus
-import com.tdl.android.model.ChatDialog
-import com.tdl.android.model.DownloadJob
-import com.tdl.android.model.ExportJob
+import com.tdl.android.data.PreferencesStore
+import com.tdl.android.model.*
 import com.tdl.android.network.TdlApiClient
+import com.tdl.android.runtime.BinaryManager
 import com.tdl.android.runtime.BootstrapManager
+import com.tdl.android.runtime.HelperBinarySpec
 import com.tdl.android.service.TdlForegroundService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -24,19 +22,42 @@ import java.io.File
 
 class TdlViewModel(app: Application) : AndroidViewModel(app) {
     val api = TdlApiClient()
+    private val prefsStore = PreferencesStore(app)
+
     val bootstrapState = BootstrapManager.state
     val serviceRunning = TdlForegroundService.isRunning
     val serviceLogs = TdlForegroundService.logs
 
-    // Navigation tab index (kept in ViewModel so state is preserved)
+    // Navigation tab index (persisted across tab switches)
     var selectedTab by mutableIntStateOf(0)
+
+    // UI Preferences (theme, dynamic color, auto-download, etc.)
+    var uiPrefs by mutableStateOf(prefsStore.load())
 
     // Downloads Tab state
     var downloads by mutableStateOf<List<DownloadJob>>(emptyList())
-    var downloadUrlInput by mutableStateOf("")
-    var downloadTitleInput by mutableStateOf("")
-    var downloadFileInput by mutableStateOf("")
+    var downloadFilter by mutableStateOf("all") // all, active, paused, completed, failed
+    var downloadSearch by mutableStateOf("")
+    var showDownloadSearch by mutableStateOf(false)
     var downloadError by mutableStateOf<String?>(null)
+
+    // Pre-Download Sheet state (for new URLs OR JSON with selective deselection!)
+    var showPreDownloadSheet by mutableStateOf(false)
+    var preDownloadTitle by mutableStateOf("")
+    var preDownloadUrlInput by mutableStateOf("")
+    var preDownloadFilePath by mutableStateOf("")
+    var preDownloadBaseDir by mutableStateOf(
+        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath + "/tdl"
+    )
+    var preDownloadSubfolder by mutableStateOf("")
+    var preDownloadEngine by mutableStateOf("auto")
+    var preDownloadThreads by mutableIntStateOf(4)
+    var preDownloadLimit by mutableIntStateOf(2)
+    var preDownloadStartPaused by mutableStateOf(false)
+    var preDownloadJsonPreview by mutableStateOf<JsonPreview?>(null)
+    var preDownloadSelectedIds by mutableStateOf<Set<Int>>(emptySet())
+    var preDownloadLoadingJson by mutableStateOf(false)
+    var preDownloadJsonSearch by mutableStateOf("")
 
     // Export Tab state
     var chats by mutableStateOf<List<ChatDialog>>(emptyList())
@@ -63,12 +84,16 @@ class TdlViewModel(app: Application) : AndroidViewModel(app) {
     var authSession by mutableStateOf<AuthSessionState?>(null)
     var authMessage by mutableStateOf<String?>(null)
 
-    // Settings Tab state
+    // Settings, Engines & Logs state
     var settings by mutableStateOf(AppSettings())
     var settingsSavedMessage by mutableStateOf<String?>(null)
     var currentBrowseDir by mutableStateOf(
         Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath
     )
+    var engines by mutableStateOf<List<EngineInfo>>(emptyList())
+    var binaryInstallStatus by mutableStateOf<Map<String, String>>(emptyMap())
+    var daemonLogs by mutableStateOf<List<String>>(emptyList())
+    var daemonLogsLoading by mutableStateOf(false)
 
     init {
         startBootstrap()
@@ -88,16 +113,21 @@ class TdlViewModel(app: Application) : AndroidViewModel(app) {
         runCatching {
             settings = api.getSettings()
             currentBrowseDir = settings.dir
+            preDownloadBaseDir = settings.dir
+            preDownloadEngine = settings.engine
+            preDownloadThreads = settings.threads
+            preDownloadLimit = settings.limit
         }
         runCatching { namespaces = api.getNamespaces() }
         runCatching { downloads = api.listDownloads() }
+        runCatching { engines = api.getEngines() }
         refreshAuthStatus()
     }
 
     private fun startPollingLoop() {
         viewModelScope.launch {
             while (isActive) {
-                if (bootstrapState.value.ready) {
+                if (bootstrapState.value.ready && serviceRunning.value) {
                     runCatching { downloads = api.listDownloads() }
                     activeExport?.let { exp ->
                         if (exp.status == "running") {
@@ -121,27 +151,140 @@ class TdlViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // --- Downloads ---
-    fun addDownload() {
-        val urls = downloadUrlInput.lines().map { it.trim() }.filter { it.isNotBlank() }
-        val files = downloadFileInput.lines().map { it.trim() }.filter { it.isNotBlank() }
-        if (urls.isEmpty() && files.isEmpty()) {
-            downloadError = "Enter a Telegram link or JSON file path"
+    fun updateUiPrefs(updated: UiPreferences) {
+        uiPrefs = updated
+        prefsStore.save(updated)
+    }
+
+    // --- Pre-Download Sheet & JSON Selection ---
+    fun openNewDownloadSheet(prefillUrl: String = "", prefillJsonPath: String = "", prefillTitle: String = "") {
+        downloadError = null
+        preDownloadTitle = prefillTitle
+        preDownloadUrlInput = prefillUrl
+        preDownloadFilePath = prefillJsonPath
+        preDownloadBaseDir = settings.dir
+        preDownloadSubfolder = ""
+        preDownloadEngine = settings.engine
+        preDownloadThreads = settings.threads
+        preDownloadLimit = settings.limit
+        preDownloadStartPaused = false
+        preDownloadJsonPreview = null
+        preDownloadSelectedIds = emptySet()
+        preDownloadJsonSearch = ""
+        showPreDownloadSheet = true
+
+        if (prefillJsonPath.isNotBlank()) {
+            loadJsonPreview(prefillJsonPath)
+        }
+    }
+
+    fun loadJsonPreview(path: String) {
+        val clean = path.trim()
+        if (clean.isEmpty()) {
+            preDownloadJsonPreview = null
+            preDownloadSelectedIds = emptySet()
             return
         }
-        downloadError = null
         viewModelScope.launch {
+            preDownloadLoadingJson = true
+            downloadError = null
+            val local = BinaryManager.parseJsonLocal(clean)
+            if (local.isSuccess) {
+                val preview = local.getOrThrow()
+                preDownloadJsonPreview = preview
+                preDownloadSelectedIds = preview.items.map { it.id }.toSet()
+            } else {
+                runCatching { api.previewJson(clean) }
+                    .onSuccess { preview ->
+                        preDownloadJsonPreview = preview
+                        preDownloadSelectedIds = preview.items.map { it.id }.toSet()
+                    }
+                    .onFailure {
+                        downloadError = "Could not parse JSON: ${it.message}"
+                        preDownloadJsonPreview = null
+                        preDownloadSelectedIds = emptySet()
+                    }
+            }
+            preDownloadLoadingJson = false
+        }
+    }
+
+    fun toggleJsonItem(id: Int) {
+        preDownloadSelectedIds = if (id in preDownloadSelectedIds) {
+            preDownloadSelectedIds - id
+        } else {
+            preDownloadSelectedIds + id
+        }
+    }
+
+    fun selectAllJsonItems() {
+        preDownloadJsonPreview?.let { p ->
+            preDownloadSelectedIds = p.items.map { it.id }.toSet()
+        }
+    }
+
+    fun deselectAllJsonItems() {
+        preDownloadSelectedIds = emptySet()
+    }
+
+    fun invertJsonSelection() {
+        preDownloadJsonPreview?.let { p ->
+            val all = p.items.map { it.id }.toSet()
+            preDownloadSelectedIds = all - preDownloadSelectedIds
+        }
+    }
+
+    fun confirmPreDownload() {
+        val urls = preDownloadUrlInput.lines().map { it.trim() }.filter { it.isNotBlank() }
+        val filePath = preDownloadFilePath.trim()
+        if (urls.isEmpty() && filePath.isEmpty()) {
+            downloadError = "Enter a link or pick a JSON file"
+            return
+        }
+
+        val targetDir = if (preDownloadSubfolder.trim().isNotBlank()) {
+            File(preDownloadBaseDir, preDownloadSubfolder.trim()).absolutePath
+        } else {
+            preDownloadBaseDir
+        }
+
+        viewModelScope.launch {
+            downloadError = null
             runCatching {
+                File(targetDir).mkdirs()
+                val filesToDownload = mutableListOf<String>()
+                if (filePath.isNotEmpty()) {
+                    val preview = preDownloadJsonPreview
+                    if (preview != null && preview.items.isNotEmpty()) {
+                        if (preDownloadSelectedIds.isEmpty()) {
+                            throw IllegalStateException("Select at least one file from the JSON")
+                        }
+                        if (preDownloadSelectedIds.size < preview.items.size) {
+                            val filtered = BinaryManager.writeFilteredJson(
+                                getApplication(), filePath, preDownloadSelectedIds
+                            ).getOrThrow()
+                            filesToDownload.add(filtered.absolutePath)
+                        } else {
+                            filesToDownload.add(filePath)
+                        }
+                    } else {
+                        filesToDownload.add(filePath)
+                    }
+                }
+
                 api.startDownload(
-                    title = downloadTitleInput.trim(),
+                    title = preDownloadTitle.trim(),
                     urls = urls,
-                    files = files,
-                    dir = settings.dir
+                    files = filesToDownload,
+                    dir = targetDir,
+                    engine = preDownloadEngine,
+                    threads = preDownloadThreads,
+                    limit = preDownloadLimit,
+                    startPaused = preDownloadStartPaused
                 )
-                downloadUrlInput = ""
-                downloadTitleInput = ""
-                downloadFileInput = ""
                 downloads = api.listDownloads()
+                showPreDownloadSheet = false
+                selectedTab = 0
             }.onFailure {
                 downloadError = it.message ?: "Failed to start download"
             }
@@ -149,20 +292,7 @@ class TdlViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun startDownloadFromJson(jsonPath: String) {
-        viewModelScope.launch {
-            runCatching {
-                api.startDownload(
-                    title = File(jsonPath).name,
-                    urls = emptyList(),
-                    files = listOf(jsonPath),
-                    dir = settings.dir
-                )
-                downloads = api.listDownloads()
-                selectedTab = 0
-            }.onFailure {
-                exportError = it.message
-            }
-        }
+        openNewDownloadSheet(prefillJsonPath = jsonPath, prefillTitle = File(jsonPath).name)
     }
 
     fun pauseDownload(id: String) {
@@ -198,6 +328,24 @@ class TdlViewModel(app: Application) : AndroidViewModel(app) {
                 api.deleteDownload(id)
                 downloads = api.listDownloads()
             }
+        }
+    }
+
+    fun pauseAll() {
+        viewModelScope.launch {
+            downloads.filter { it.status == "downloading" || it.status == "queued" }.forEach {
+                runCatching { api.pauseDownload(it.id) }
+            }
+            runCatching { downloads = api.listDownloads() }
+        }
+    }
+
+    fun resumeAll() {
+        viewModelScope.launch {
+            downloads.filter { it.status == "paused" }.forEach {
+                runCatching { api.resumeDownload(it.id) }
+            }
+            runCatching { downloads = api.listDownloads() }
         }
     }
 
@@ -328,7 +476,7 @@ class TdlViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // --- Settings & Folders ---
+    // --- Settings, Engines, Daemon & Logs ---
     fun saveSettings(updated: AppSettings = settings) {
         viewModelScope.launch {
             runCatching {
@@ -354,9 +502,73 @@ class TdlViewModel(app: Application) : AndroidViewModel(app) {
         return ok
     }
 
+    fun refreshEngines() {
+        viewModelScope.launch {
+            runCatching { engines = api.getEngines() }
+        }
+    }
+
+    fun installHelperBinary(spec: HelperBinarySpec, customUrl: String? = null) {
+        viewModelScope.launch {
+            binaryInstallStatus = binaryInstallStatus + (spec.id to "Downloading...")
+            val res = BinaryManager.installBinary(getApplication(), spec, customUrl)
+            binaryInstallStatus = binaryInstallStatus + (
+                spec.id to (res.fold(
+                    onSuccess = { "Installed (${it.length() / 1024 / 1024} MB)" },
+                    onFailure = { "Failed: ${it.message}" }
+                ))
+            )
+            refreshEngines()
+        }
+    }
+
+    fun removeHelperBinary(id: String) {
+        BinaryManager.removeBinary(getApplication(), id)
+        binaryInstallStatus = binaryInstallStatus + (id to "Removed")
+        refreshEngines()
+    }
+
+    fun refreshLogs() {
+        viewModelScope.launch {
+            daemonLogsLoading = true
+            val remote = runCatching { api.getLogs(250) }.getOrNull()
+            daemonLogs = if (!remote.isNullOrEmpty()) {
+                remote
+            } else {
+                TdlForegroundService.readLocalLogFile(getApplication(), 250)
+            }
+            daemonLogsLoading = false
+        }
+    }
+
+    fun clearAllLogs() {
+        viewModelScope.launch {
+            runCatching { api.clearLogs() }
+            TdlForegroundService.clearLocalLogFile(getApplication())
+            daemonLogs = emptyList()
+        }
+    }
+
+    fun killDaemon() {
+        TdlForegroundService.kill(getApplication())
+        settingsSavedMessage = "Background daemon killed"
+    }
+
+    fun startDaemon() {
+        val ctx = getApplication<Application>()
+        TdlForegroundService.start(ctx)
+        viewModelScope.launch {
+            delay(1500)
+            loadInitialData()
+        }
+    }
+
     fun restartService() {
         val ctx = getApplication<Application>()
-        TdlForegroundService.stop(ctx)
-        startBootstrap(force = true)
+        TdlForegroundService.restart(ctx)
+        viewModelScope.launch {
+            delay(1500)
+            loadInitialData()
+        }
     }
 }

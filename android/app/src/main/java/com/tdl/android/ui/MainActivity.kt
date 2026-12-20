@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.tdl.android.model.BootstrapState
+import com.tdl.android.ui.theme.TdlTheme
 
 class MainActivity : ComponentActivity() {
     private val notifLauncher = registerForActivityResult(
@@ -42,8 +43,11 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
-                val vm: TdlViewModel = viewModel()
+            val vm: TdlViewModel = viewModel()
+            TdlTheme(
+                themeMode = vm.uiPrefs.themeMode,
+                dynamicColor = vm.uiPrefs.dynamicColor
+            ) {
                 val bootstrap by vm.bootstrapState.collectAsState()
 
                 Surface(modifier = Modifier.fillMaxSize()) {

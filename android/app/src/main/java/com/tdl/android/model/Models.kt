@@ -14,7 +14,19 @@ data class AppSettings(
     val group: Boolean = false,
     val takeout: Boolean = false,
     val desc: Boolean = false,
-    val debug: Boolean = false
+    val debug: Boolean = false,
+    val engine: String = "auto",
+    val maxRetries: Int = 3,
+    val aria2Args: String = ""
+)
+
+data class UiPreferences(
+    val themeMode: String = "system", // "system", "dark", "light"
+    val dynamicColor: Boolean = true,
+    val autoStartService: Boolean = true,
+    val autoDownloadClipboard: Boolean = false,
+    val wifiOnly: Boolean = false,
+    val showNotifications: Boolean = true
 )
 
 data class DownloadJob(
@@ -23,6 +35,7 @@ data class DownloadJob(
     val urls: List<String>,
     val files: List<String>,
     val dir: String,
+    val engine: String = "tdl",
     val status: String,
     val downloadedBytes: Long,
     val totalBytes: Long,
@@ -78,6 +91,30 @@ data class AuthSessionState(
     val qrUrl: String = "",
     val user: UserInfo? = null,
     val error: String = ""
+)
+
+data class EngineInfo(
+    val id: String,
+    val name: String,
+    val description: String,
+    val available: Boolean,
+    val path: String = "",
+    val version: String = ""
+)
+
+data class JsonFileItem(
+    val id: Int,
+    val type: String,
+    val file: String,
+    val date: Int = 0,
+    val text: String = ""
+)
+
+data class JsonPreview(
+    val path: String,
+    val chatId: Long = 0L,
+    val count: Int = 0,
+    val items: List<JsonFileItem> = emptyList()
 )
 
 data class BootstrapItem(

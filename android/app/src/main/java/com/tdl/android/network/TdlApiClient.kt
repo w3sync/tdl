@@ -5,7 +5,10 @@ import com.tdl.android.model.AuthSessionState
 import com.tdl.android.model.AuthStatus
 import com.tdl.android.model.ChatDialog
 import com.tdl.android.model.DownloadJob
+import com.tdl.android.model.EngineInfo
 import com.tdl.android.model.ExportJob
+import com.tdl.android.model.JsonFileItem
+import com.tdl.android.model.JsonPreview
 import com.tdl.android.model.UserInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -56,6 +59,52 @@ class TdlApiClient(
         request("POST", "/shutdown").optBoolean("ok", false)
     }.getOrDefault(false)
 
+    suspend fun getEngines(): List<EngineInfo> {
+        val o = request("GET", "/engines")
+        val arr = o.optJSONArray("engines") ?: return emptyList()
+        return List(arr.length()) { i ->
+            val e = arr.getJSONObject(i)
+            EngineInfo(
+                id = e.optString("id"),
+                name = e.optString("name"),
+                description = e.optString("description"),
+                available = e.optBoolean("available", false),
+                path = e.optString("path", ""),
+                version = e.optString("version", "")
+            )
+        }
+    }
+
+    suspend fun getLogs(lines: Int = 200): List<String> {
+        val o = request("GET", "/logs?lines=$lines")
+        val arr = o.optJSONArray("lines") ?: return emptyList()
+        return List(arr.length()) { arr.optString(it) }
+    }
+
+    suspend fun clearLogs(): Boolean = runCatching {
+        request("DELETE", "/logs").optBoolean("ok", false)
+    }.getOrDefault(false)
+
+    suspend fun previewJson(path: String): JsonPreview {
+        val o = request("POST", "/json/preview", JSONObject().apply { put("path", path) })
+        val arr = o.optJSONArray("items") ?: JSONArray()
+        return JsonPreview(
+            path = o.optString("path", path),
+            chatId = o.optLong("chatId", 0L),
+            count = o.optInt("count", arr.length()),
+            items = List(arr.length()) { i ->
+                val m = arr.getJSONObject(i)
+                JsonFileItem(
+                    id = m.optInt("id"),
+                    type = m.optString("type", "message"),
+                    file = m.optString("file", ""),
+                    date = m.optInt("date", 0),
+                    text = m.optString("text", "")
+                )
+            }
+        )
+    }
+
     suspend fun getSettings(): AppSettings {
         val o = request("GET", "/settings")
         return AppSettings(
@@ -72,7 +121,10 @@ class TdlApiClient(
             group = o.optBoolean("group", false),
             takeout = o.optBoolean("takeout", false),
             desc = o.optBoolean("desc", false),
-            debug = o.optBoolean("debug", false)
+            debug = o.optBoolean("debug", false),
+            engine = o.optString("engine", "auto"),
+            maxRetries = o.optInt("maxRetries", 3),
+            aria2Args = o.optString("aria2Args", "")
         )
     }
 
@@ -92,6 +144,9 @@ class TdlApiClient(
             put("takeout", s.takeout)
             put("desc", s.desc)
             put("debug", s.debug)
+            put("engine", s.engine)
+            put("maxRetries", s.maxRetries)
+            put("aria2Args", s.aria2Args)
         }
         request("PUT", "/settings", body)
         return s
@@ -253,13 +308,21 @@ class TdlApiClient(
         title: String,
         urls: List<String>,
         files: List<String>,
-        dir: String
+        dir: String,
+        engine: String = "auto",
+        threads: Int = 0,
+        limit: Int = 0,
+        startPaused: Boolean = false
     ): DownloadJob {
         val body = JSONObject().apply {
             put("title", title)
             put("urls", JSONArray(urls))
             put("files", JSONArray(files))
             put("dir", dir)
+            put("engine", engine)
+            if (threads > 0) put("threads", threads)
+            if (limit > 0) put("limit", limit)
+            put("startPaused", startPaused)
         }
         return parseDownloadJob(request("POST", "/downloads", body))
     }
@@ -286,6 +349,7 @@ class TdlApiClient(
             urls = List(urlsArr.length()) { urlsArr.getString(it) },
             files = List(filesArr.length()) { filesArr.getString(it) },
             dir = o.optString("dir", ""),
+            engine = o.optString("engine", "tdl"),
             status = o.optString("status", "queued"),
             downloadedBytes = o.optLong("downloadedBytes", 0L),
             totalBytes = o.optLong("totalBytes", 0L),

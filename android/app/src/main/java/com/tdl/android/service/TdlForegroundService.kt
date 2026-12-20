@@ -32,6 +32,8 @@ class TdlForegroundService : Service() {
         private const val CHANNEL_ID = "tdl_service_channel"
         private const val NOTIF_ID = 1001
         const val ACTION_STOP = "com.tdl.android.STOP_SERVICE"
+        const val ACTION_KILL = "com.tdl.android.KILL_SERVICE"
+        const val ACTION_RESTART = "com.tdl.android.RESTART_SERVICE"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning = _isRunning.asStateFlow()
@@ -51,6 +53,40 @@ class TdlForegroundService : Service() {
         fun stop(context: Context) {
             context.stopService(Intent(context, TdlForegroundService::class.java))
         }
+
+        fun kill(context: Context) {
+            val intent = Intent(context, TdlForegroundService::class.java).apply {
+                action = ACTION_KILL
+            }
+            context.startService(intent)
+        }
+
+        fun restart(context: Context) {
+            val intent = Intent(context, TdlForegroundService::class.java).apply {
+                action = ACTION_RESTART
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun readLocalLogFile(context: Context, maxLines: Int = 200): List<String> {
+            val logFile = File(context.filesDir, ".tdl/log/latest.log")
+            if (!logFile.exists()) return emptyList()
+            return runCatching {
+                logFile.readLines().takeLast(maxLines)
+            }.getOrDefault(emptyList())
+        }
+
+        fun clearLocalLogFile(context: Context) {
+            _logs.value = emptyList()
+            val logFile = File(context.filesDir, ".tdl/log/latest.log")
+            if (logFile.exists()) {
+                runCatching { logFile.writeText("") }
+            }
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -69,9 +105,25 @@ class TdlForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP, ACTION_KILL -> {
+                appendLog("Stopping daemon by user request...")
+                scope.launch {
+                    runCatching { api.shutdown() }
+                    daemonProcess?.destroyForcibly()
+                    daemonProcess = null
+                    stopSelf()
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_RESTART -> {
+                appendLog("Restarting daemon by user request...")
+                scope.launch {
+                    runCatching { api.shutdown() }
+                    daemonProcess?.destroyForcibly()
+                    daemonProcess = null
+                }
+            }
         }
 
         startForeground(NOTIF_ID, buildNotification("TDL Engine Running", "Ready for downloads"))
@@ -116,6 +168,7 @@ class TdlForegroundService : Service() {
                 pb.directory(filesDir)
                 pb.environment()["TDL_HOME"] = filesDir.absolutePath
                 pb.environment()["HOME"] = filesDir.absolutePath
+                pb.environment()["TDL_BIN_DIR"] = File(filesDir, "bin").apply { mkdirs() }.absolutePath
                 pb.redirectErrorStream(true)
                 proc = pb.start()
                 daemonProcess = proc

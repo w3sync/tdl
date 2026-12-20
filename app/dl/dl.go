@@ -112,11 +112,12 @@ func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Opti
 		color.Yellow("Restart download by 'restart' flag")
 	}
 
-	defer func() { // save progress
+	defer func() { // save progress using uncanceled context so pause/cancel persists cleanly
+		persistCtx := context.WithoutCancel(ctx)
 		if rerr != nil { // download is interrupted
-			multierr.AppendInto(&rerr, saveProgress(ctx, kvd, it))
+			multierr.AppendInto(&rerr, saveProgress(persistCtx, kvd, it))
 		} else { // if finished, we should clear resume key
-			multierr.AppendInto(&rerr, kvd.Delete(ctx, key.Resume(it.Fingerprint())))
+			multierr.AppendInto(&rerr, kvd.Delete(persistCtx, key.Resume(it.Fingerprint())))
 		}
 	}()
 

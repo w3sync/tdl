@@ -24,7 +24,6 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/iyear/tdl/app/chat"
-	"github.com/iyear/tdl/app/dl"
 	"github.com/iyear/tdl/core/logctx"
 	"github.com/iyear/tdl/core/storage"
 	tclientcore "github.com/iyear/tdl/core/tclient"
@@ -59,9 +58,10 @@ type authSession struct {
 }
 
 type Manager struct {
-	ctx    context.Context
-	kvEng  kv.Storage
-	logger *zap.Logger
+	ctx     context.Context
+	kvEng   kv.Storage
+	logger  *zap.Logger
+	engines *EngineRegistry
 
 	mu       sync.RWMutex
 	settings Settings
@@ -77,6 +77,7 @@ func NewManager(ctx context.Context, kvEng kv.Storage, logger *zap.Logger) *Mana
 		ctx:      ctx,
 		kvEng:    kvEng,
 		logger:   logger,
+		engines:  NewEngineRegistry(),
 		settings: DefaultSettings(),
 		jobs:     make(map[string]*DownloadJob),
 		runs:     make(map[string]*activeRun),
@@ -117,6 +118,12 @@ func (m *Manager) loadSettings() {
 		}
 		if s.Template == "" {
 			s.Template = DefaultSettings().Template
+		}
+		if s.Engine == "" {
+			s.Engine = "auto"
+		}
+		if s.MaxRetries < 0 {
+			s.MaxRetries = 3
 		}
 		m.settings = s
 	}
@@ -722,6 +729,11 @@ func (m *Manager) StartDownload(req DownloadRequest) (*DownloadJob, error) {
 		tmpl = s.Template
 	}
 
+	initialStatus := StatusDownloading
+	if req.StartPaused {
+		initialStatus = StatusPaused
+	}
+
 	now := time.Now()
 	job := &DownloadJob{
 		ID:         uuid.NewString(),
@@ -741,17 +753,25 @@ func (m *Manager) StartDownload(req DownloadRequest) (*DownloadJob, error) {
 		PoolSize:   intOr(req.PoolSize, s.PoolSize),
 		DelayMs:    intOr(req.DelayMs, s.DelayMs),
 		Template:   tmpl,
-		Status:     StatusDownloading,
+		Engine:     req.Engine,
+		Status:     initialStatus,
 		CreatedAt:  now,
 		UpdatedAt:  now,
 	}
+	if job.Engine == "" {
+		job.Engine = s.Engine
+	}
+	selectedEngine := m.engines.Select(job.Engine, job)
+	job.Engine = selectedEngine.ID()
 
 	m.mu.Lock()
 	m.jobs[job.ID] = job
 	m.saveJobsLocked()
 	m.mu.Unlock()
 
-	m.launchJob(job, false)
+	if !req.StartPaused {
+		m.launchJob(job, false)
+	}
 	return job, nil
 }
 
@@ -918,11 +938,70 @@ func (o *jobObserver) recomputeLocked() {
 	o.job.UpdatedAt = now
 }
 
+func (m *Manager) ListEngines() []EngineInfo {
+	return m.engines.List()
+}
+
+func (m *Manager) ReadLogs(maxLines int) []string {
+	if maxLines <= 0 {
+		maxLines = 200
+	}
+	logFile := filepath.Join(consts.LogPath, "latest.log")
+	b, err := os.ReadFile(logFile)
+	if err != nil {
+		return []string{}
+	}
+	raw := strings.Split(strings.TrimRight(string(b), "\r\n"), "\n")
+	if len(raw) > maxLines {
+		raw = raw[len(raw)-maxLines:]
+	}
+	return raw
+}
+
+func (m *Manager) ClearLogs() error {
+	logFile := filepath.Join(consts.LogPath, "latest.log")
+	return os.WriteFile(logFile, []byte{}, 0o644)
+}
+
+func (m *Manager) PreviewJSON(path string) (*JsonPreviewResponse, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, errors.Wrap(err, "read json file")
+	}
+	var tdlDoc struct {
+		ID       int64          `json:"id"`
+		Messages []JsonFileItem `json:"messages"`
+	}
+	if err := json.Unmarshal(b, &tdlDoc); err != nil {
+		return nil, errors.Wrap(err, "parse json file")
+	}
+	return &JsonPreviewResponse{
+		Path:   path,
+		ChatID: tdlDoc.ID,
+		Count:  len(tdlDoc.Messages),
+		Items:  tdlDoc.Messages,
+	}, nil
+}
+
+func isTransientNetErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "network is unreachable") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "timeout") ||
+		strings.Contains(msg, "eof")
+}
+
 func (m *Manager) launchJob(job *DownloadJob, cont bool) {
 	jobCtx, cancel := context.WithCancel(m.ctx)
 	run := &activeRun{cancel: cancel}
+	engine := m.engines.Select(job.Engine, job)
 
 	m.mu.Lock()
+	job.Engine = engine.ID()
 	m.runs[job.ID] = run
 	m.mu.Unlock()
 
@@ -932,29 +1011,35 @@ func (m *Manager) launchJob(job *DownloadJob, cont bool) {
 		items: make(map[int]*itemProgress),
 	}
 
+	maxRetries := m.GetSettings().MaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+
 	go func() {
 		defer cancel()
-		err := m.runWithAuth(jobCtx, "", func(ctx context.Context, c *telegram.Client, kvd storage.Storage) error {
-			return dl.Run(logctx.With(ctx, m.logger.Named("dl")), c, kvd, dl.Options{
-				Dir:        job.Dir,
-				RewriteExt: job.RewriteExt,
-				SkipSame:   job.SkipSame,
-				Template:   job.Template,
-				URLs:       job.URLs,
-				Files:      job.Files,
-				Include:    job.Include,
-				Exclude:    job.Exclude,
-				Desc:       job.Desc,
-				Takeout:    job.Takeout,
-				Group:      job.Group,
-				Continue:   cont,
-				Threads:    job.Threads,
-				Limit:      job.Limit,
-				PoolSize:   job.PoolSize,
-				Delay:      time.Duration(job.DelayMs) * time.Millisecond,
-				Observer:   obs,
-			})
-		})
+		var err error
+		for attempt := 0; attempt <= maxRetries; attempt++ {
+			err = engine.Run(jobCtx, m, job, cont || attempt > 0, obs)
+			if err == nil || run.pauseRequested || run.cancelRequested || errors.Is(err, context.Canceled) {
+				break
+			}
+			if !isTransientNetErr(err) || attempt == maxRetries {
+				break
+			}
+			m.logger.Warn("Transient download error, retrying",
+				zap.String("jobId", job.ID),
+				zap.Int("attempt", attempt+1),
+				zap.Error(err))
+			select {
+			case <-time.After(time.Duration(attempt+1) * 2 * time.Second):
+			case <-jobCtx.Done():
+				err = jobCtx.Err()
+			}
+			if errors.Is(err, context.Canceled) {
+				break
+			}
+		}
 
 		m.mu.Lock()
 		delete(m.runs, job.ID)

@@ -28,17 +28,22 @@ type Settings struct {
 	Takeout    bool   `json:"takeout"`
 	Desc       bool   `json:"desc"`
 	Debug      bool   `json:"debug"`
+	Engine     string `json:"engine"`     // "auto", "tdl", "aria2c"
+	MaxRetries int    `json:"maxRetries"` // auto-retry count for transient network drops
+	Aria2Args  string `json:"aria2Args"`  // optional extra flags for aria2c
 }
 
 func DefaultSettings() Settings {
 	return Settings{
-		Namespace: "default",
-		Dir:       "/storage/emulated/0/Download/tdl",
-		Threads:   4,
-		Limit:     2,
-		PoolSize:  8,
-		DelayMs:   0,
-		Template:  `{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}`,
+		Namespace:  "default",
+		Dir:        "/storage/emulated/0/Download/tdl",
+		Threads:    4,
+		Limit:      2,
+		PoolSize:   8,
+		DelayMs:    0,
+		Template:   `{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}`,
+		Engine:     "auto",
+		MaxRetries: 3,
 	}
 }
 
@@ -59,6 +64,8 @@ type DownloadRequest struct {
 	PoolSize   int      `json:"poolSize,omitempty"`
 	DelayMs    int      `json:"delayMs,omitempty"`
 	Template   string   `json:"template,omitempty"`
+	Engine     string   `json:"engine,omitempty"`     // "auto", "tdl", "aria2c"
+	StartPaused bool    `json:"startPaused,omitempty"`
 }
 
 type DownloadJob struct {
@@ -79,6 +86,7 @@ type DownloadJob struct {
 	PoolSize        int       `json:"poolSize"`
 	DelayMs         int       `json:"delayMs"`
 	Template        string    `json:"template"`
+	Engine          string    `json:"engine"`
 	Status          JobStatus `json:"status"`
 	DownloadedBytes int64     `json:"downloadedBytes"`
 	TotalBytes      int64     `json:"totalBytes"`
@@ -89,6 +97,30 @@ type DownloadJob struct {
 	Error           string    `json:"error,omitempty"`
 	CreatedAt       time.Time `json:"createdAt"`
 	UpdatedAt       time.Time `json:"updatedAt"`
+}
+
+type EngineInfo struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Available   bool   `json:"available"`
+	Path        string `json:"path,omitempty"`
+	Version     string `json:"version,omitempty"`
+}
+
+type JsonFileItem struct {
+	ID   int    `json:"id"`
+	Type string `json:"type"`
+	File string `json:"file"`
+	Date int    `json:"date,omitempty"`
+	Text string `json:"text,omitempty"`
+}
+
+type JsonPreviewResponse struct {
+	Path     string         `json:"path"`
+	ChatID   int64          `json:"chatId,omitempty"`
+	Count    int            `json:"count"`
+	Items    []JsonFileItem `json:"items"`
 }
 
 type ExportRequest struct {

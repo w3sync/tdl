@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -42,6 +43,47 @@ func Run(ctx context.Context, addr string) error {
 			time.Sleep(100 * time.Millisecond)
 			cancelDaemon()
 		}()
+	}).Methods(http.MethodPost)
+
+	// Engines & helper binaries
+	api.HandleFunc("/engines", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"engines": mgr.ListEngines()})
+	}).Methods(http.MethodGet)
+
+	// Logs
+	api.HandleFunc("/logs", func(w http.ResponseWriter, r *http.Request) {
+		lines := 200
+		if v := r.URL.Query().Get("lines"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				lines = n
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"lines": mgr.ReadLogs(lines)})
+	}).Methods(http.MethodGet)
+
+	api.HandleFunc("/logs", func(w http.ResponseWriter, r *http.Request) {
+		if err := mgr.ClearLogs(); err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}).Methods(http.MethodDelete)
+
+	// JSON Preview (for deselecting files before download)
+	api.HandleFunc("/json/preview", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Path string `json:"path"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		preview, err := mgr.PreviewJSON(body.Path)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, preview)
 	}).Methods(http.MethodPost)
 
 	// Settings

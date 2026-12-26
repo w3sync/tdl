@@ -34,6 +34,10 @@ class TdlForegroundService : Service() {
         const val ACTION_STOP = "com.tdl.android.STOP_SERVICE"
         const val ACTION_KILL = "com.tdl.android.KILL_SERVICE"
         const val ACTION_RESTART = "com.tdl.android.RESTART_SERVICE"
+        const val ACTION_PAUSE_DOWNLOADS = "com.tdl.android.PAUSE_DOWNLOADS"
+        const val ACTION_RESUME_DOWNLOADS = "com.tdl.android.RESUME_DOWNLOADS"
+        const val ACTION_CANCEL_DOWNLOADS = "com.tdl.android.CANCEL_DOWNLOADS"
+        const val EXTRA_JOB_ID = "extra_job_id"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning = _isRunning.asStateFlow()
@@ -124,6 +128,51 @@ class TdlForegroundService : Service() {
                     daemonProcess = null
                 }
             }
+            ACTION_PAUSE_DOWNLOADS -> {
+                val jobId = intent.getStringExtra(EXTRA_JOB_ID)
+                scope.launch {
+                    runCatching {
+                        if (!jobId.isNullOrBlank()) {
+                            api.pauseDownload(jobId)
+                        } else {
+                            api.listDownloads()
+                                .filter { it.status == "downloading" || it.status == "queued" }
+                                .forEach { runCatching { api.pauseDownload(it.id) } }
+                        }
+                        updateNotificationNow()
+                    }
+                }
+            }
+            ACTION_RESUME_DOWNLOADS -> {
+                val jobId = intent.getStringExtra(EXTRA_JOB_ID)
+                scope.launch {
+                    runCatching {
+                        if (!jobId.isNullOrBlank()) {
+                            api.resumeDownload(jobId)
+                        } else {
+                            api.listDownloads()
+                                .filter { it.status == "paused" }
+                                .forEach { runCatching { api.resumeDownload(it.id) } }
+                        }
+                        updateNotificationNow()
+                    }
+                }
+            }
+            ACTION_CANCEL_DOWNLOADS -> {
+                val jobId = intent.getStringExtra(EXTRA_JOB_ID)
+                scope.launch {
+                    runCatching {
+                        if (!jobId.isNullOrBlank()) {
+                            api.cancelDownload(jobId)
+                        } else {
+                            api.listDownloads()
+                                .filter { it.status == "downloading" || it.status == "queued" || it.status == "paused" }
+                                .forEach { runCatching { api.cancelDownload(it.id) } }
+                        }
+                        updateNotificationNow()
+                    }
+                }
+            }
         }
 
         startForeground(NOTIF_ID, buildNotification("TDL Engine Running", "Ready for downloads"))
@@ -191,26 +240,101 @@ class TdlForegroundService : Service() {
     }
 
     private suspend fun pollDownloadsNotificationLoop() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         while (scope.isActive) {
-            runCatching {
-                val jobs = api.listDownloads()
-                val active = jobs.filter { it.status == "downloading" }
-                if (active.isNotEmpty()) {
-                    val totalSpeed = active.sumOf { it.speedBps }
-                    val speedStr = formatBytes(totalSpeed) + "/s"
-                    val title = if (active.size == 1) active.first().title else "${active.size} active downloads"
-                    val current = active.first().currentFile.ifBlank { "Preparing..." }
-                    nm.notify(NOTIF_ID, buildNotification("$title • $speedStr", current))
-                } else {
-                    val pausedCount = jobs.count { it.status == "paused" }
-                    val sub = if (pausedCount > 0) "$pausedCount paused download(s)" else "Idle • Tap to open"
-                    nm.notify(NOTIF_ID, buildNotification("TDL Engine Running", sub))
-                }
-            }
-            delay(2000)
+            runCatching { updateNotificationNow() }
+            delay(1500)
         }
     }
+
+    private suspend fun updateNotificationNow() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val jobs = api.listDownloads()
+        val active = jobs.filter { it.status == "downloading" || it.status == "queued" }
+        val paused = jobs.filter { it.status == "paused" }
+
+        when {
+            active.isNotEmpty() -> {
+                val totalSpeed = active.sumOf { it.speedBps }
+                val totalBytes = active.sumOf { it.totalBytes }
+                val dlBytes = active.sumOf { it.downloadedBytes }
+                val totalItems = active.sumOf { it.totalItems }
+                val doneItems = active.sumOf { it.completedItems }
+
+                val (progress, indeterminate) = when {
+                    totalBytes > 0 -> ((dlBytes * 100L) / totalBytes).toInt().coerceIn(0, 100) to false
+                    totalItems > 0 -> ((doneItems * 100L) / totalItems).toInt().coerceIn(0, 100) to false
+                    else -> 0 to true
+                }
+
+                val speedStr = if (totalSpeed > 0) "${formatBytes(totalSpeed)}/s" else "Connecting..."
+                val baseTitle = if (active.size == 1) active.first().title else "${active.size} active downloads"
+                val title = if (!indeterminate) "$baseTitle • $progress%" else baseTitle
+
+                val sizeText = if (totalBytes > 0) "${formatBytes(dlBytes)} / ${formatBytes(totalBytes)}" else ""
+                val fileText = active.first().currentFile.ifBlank { "" }
+                val sub = listOf(speedStr, sizeText, fileText).filter { it.isNotBlank() }.joinToString(" • ")
+
+                val targetId = if (active.size == 1) active.first().id else null
+                nm.notify(
+                    NOTIF_ID,
+                    buildNotification(
+                        title = title,
+                        text = sub.ifBlank { "Downloading..." },
+                        progress = progress,
+                        indeterminate = indeterminate,
+                        showProgress = true,
+                        state = NotifDownloadState.ACTIVE,
+                        jobId = targetId
+                    )
+                )
+            }
+            paused.isNotEmpty() -> {
+                val totalBytes = paused.sumOf { it.totalBytes }
+                val dlBytes = paused.sumOf { it.downloadedBytes }
+                val totalItems = paused.sumOf { it.totalItems }
+                val doneItems = paused.sumOf { it.completedItems }
+
+                val progress = when {
+                    totalBytes > 0 -> ((dlBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                    totalItems > 0 -> ((doneItems * 100L) / totalItems).toInt().coerceIn(0, 100)
+                    else -> 0
+                }
+                val hasKnownProgress = totalBytes > 0 || totalItems > 0
+                val title = if (paused.size == 1) "${paused.first().title} (Paused)" else "${paused.size} paused downloads"
+                val sub = if (totalBytes > 0) {
+                    "$progress% • ${formatBytes(dlBytes)} / ${formatBytes(totalBytes)}"
+                } else {
+                    "Paused • Tap Resume to continue"
+                }
+
+                val targetId = if (paused.size == 1) paused.first().id else null
+                nm.notify(
+                    NOTIF_ID,
+                    buildNotification(
+                        title = title,
+                        text = sub,
+                        progress = progress,
+                        indeterminate = false,
+                        showProgress = hasKnownProgress,
+                        state = NotifDownloadState.PAUSED,
+                        jobId = targetId
+                    )
+                )
+            }
+            else -> {
+                nm.notify(
+                    NOTIF_ID,
+                    buildNotification(
+                        title = "TDL Engine Running",
+                        text = "Idle • Tap to open",
+                        state = NotifDownloadState.IDLE
+                    )
+                )
+            }
+        }
+    }
+
+    private enum class NotifDownloadState { IDLE, ACTIVE, PAUSED }
 
     private fun appendLog(line: String) {
         val current = _logs.value
@@ -243,7 +367,26 @@ class TdlForegroundService : Service() {
         }
     }
 
-    private fun buildNotification(title: String, text: String): Notification {
+    private fun servicePendingIntent(requestCode: Int, action: String, jobId: String? = null): PendingIntent {
+        val intent = Intent(this, TdlForegroundService::class.java).apply {
+            this.action = action
+            if (!jobId.isNullOrBlank()) putExtra(EXTRA_JOB_ID, jobId)
+        }
+        return PendingIntent.getService(
+            this, requestCode, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun buildNotification(
+        title: String,
+        text: String,
+        progress: Int = 0,
+        indeterminate: Boolean = false,
+        showProgress: Boolean = false,
+        state: NotifDownloadState = NotifDownloadState.IDLE,
+        jobId: String? = null
+    ): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
@@ -252,23 +395,61 @@ class TdlForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val stopIntent = Intent(this, TdlForegroundService::class.java).apply {
-            action = ACTION_STOP
-        }
-        val pendingStop = PendingIntent.getService(
-            this, 1, stopIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(
+                when (state) {
+                    NotifDownloadState.ACTIVE -> android.R.drawable.stat_sys_download
+                    NotifDownloadState.PAUSED -> android.R.drawable.ic_media_pause
+                    NotifDownloadState.IDLE -> android.R.drawable.stat_sys_download_done
+                }
+            )
             .setContentTitle(title)
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(pendingOpen)
-            .addAction(android.R.drawable.ic_media_pause, "Stop", pendingStop)
-            .build()
+
+        if (showProgress) {
+            builder.setProgress(100, progress, indeterminate)
+        } else {
+            builder.setProgress(0, 0, false)
+        }
+
+        when (state) {
+            NotifDownloadState.ACTIVE -> {
+                builder.addAction(
+                    android.R.drawable.ic_media_pause,
+                    "Pause",
+                    servicePendingIntent(2, ACTION_PAUSE_DOWNLOADS, jobId)
+                )
+                builder.addAction(
+                    android.R.drawable.ic_menu_close_clear_cancel,
+                    "Cancel",
+                    servicePendingIntent(3, ACTION_CANCEL_DOWNLOADS, jobId)
+                )
+            }
+            NotifDownloadState.PAUSED -> {
+                builder.addAction(
+                    android.R.drawable.ic_media_play,
+                    "Resume",
+                    servicePendingIntent(4, ACTION_RESUME_DOWNLOADS, jobId)
+                )
+                builder.addAction(
+                    android.R.drawable.ic_menu_close_clear_cancel,
+                    "Cancel",
+                    servicePendingIntent(3, ACTION_CANCEL_DOWNLOADS, jobId)
+                )
+            }
+            NotifDownloadState.IDLE -> Unit
+        }
+
+        builder.addAction(
+            android.R.drawable.ic_lock_power_off,
+            "Close",
+            servicePendingIntent(1, ACTION_STOP)
+        )
+
+        return builder.build()
     }
 
     override fun onDestroy() {

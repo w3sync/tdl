@@ -397,26 +397,58 @@ fun SettingsScreen(
     }
 
     installDialogSpec?.let { spec ->
-        var customUrl by remember { mutableStateOf("") }
+        var useDefault by remember(spec.id) { mutableStateOf(true) }
+        var customUrl by remember(spec.id) { mutableStateOf(spec.defaultRepo) }
         AlertDialog(
             onDismissRequest = { installDialogSpec = null },
             title = { Text("Install ${spec.name}") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(spec.description, style = MaterialTheme.typography.bodySmall)
-                    OutlinedTextField(
-                        value = customUrl,
-                        onValueChange = { customUrl = it },
-                        label = { Text("Custom download URL (optional)") },
-                        placeholder = { Text("Leave blank for default release URL") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                    Text(
+                        spec.note,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = useDefault,
+                            onClick = { useDefault = true },
+                            label = { Text("Default repo") }
+                        )
+                        FilterChip(
+                            selected = !useDefault,
+                            onClick = { useDefault = false },
+                            label = { Text("Custom URL / repo") }
+                        )
+                    }
+                    if (useDefault) {
+                        Text(
+                            "Source: ${spec.defaultRepo}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    } else {
+                        OutlinedTextField(
+                            value = customUrl,
+                            onValueChange = { customUrl = it },
+                            label = { Text("GitHub repo URL or direct asset URL") },
+                            placeholder = { Text(spec.upstreamRepo) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            "Accepts owner/repo, https://github.com/owner/repo, or a direct binary/.zip URL.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             },
             confirmButton = {
                 Button(onClick = {
-                    vm.installHelperBinary(spec, customUrl.trim().ifBlank { null })
+                    val source = if (useDefault) null else customUrl.trim().ifBlank { null }
+                    vm.installHelperBinary(spec, source)
                     installDialogSpec = null
                 }) { Text("Download & install") }
             },

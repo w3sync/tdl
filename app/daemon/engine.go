@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gotd/td/telegram"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/iyear/tdl/app/dl"
 	"github.com/iyear/tdl/core/logctx"
@@ -69,13 +70,32 @@ func (r *EngineRegistry) Select(preferred string, job *DownloadJob) DownloadEngi
 		}
 	}
 
-	// Auto-select: prefer aria2c for direct HTTP/FTP/magnet URLs when available
+	// Auto-select: prefer aria2c for direct HTTP/FTP/magnet URLs when available;
+	// use native tdl engine for Telegram links/JSON by default (user can explicitly choose aria2c to use tdl --serve + aria2c).
 	if aria, ok := r.engines["aria2c"]; ok {
-		if _, _, avail := aria.ResolveBinary(); avail && aria.CanHandle(job) {
+		if _, _, avail := aria.ResolveBinary(); avail && isDirectHTTPOrMagnetJob(job) {
 			return aria
 		}
 	}
 	return r.engines["tdl"]
+}
+
+func isDirectHTTPOrMagnetJob(job *DownloadJob) bool {
+	if job == nil || len(job.Files) > 0 || len(job.URLs) == 0 {
+		return false
+	}
+	for _, u := range job.URLs {
+		lu := strings.ToLower(strings.TrimSpace(u))
+		if strings.Contains(lu, "t.me/") || strings.Contains(lu, "telegram.me/") {
+			return false
+		}
+		if strings.HasPrefix(lu, "http://") || strings.HasPrefix(lu, "https://") ||
+			strings.HasPrefix(lu, "ftp://") || strings.HasPrefix(lu, "magnet:") {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func (r *EngineRegistry) List() []EngineInfo {
@@ -96,7 +116,6 @@ func (r *EngineRegistry) List() []EngineInfo {
 		})
 	}
 
-	// Also report optional companion helper binaries
 	for _, helper := range []struct {
 		id, name, desc string
 	}{
@@ -183,35 +202,29 @@ func (e *tdlEngine) Run(ctx context.Context, mgr *Manager, job *DownloadJob, con
 }
 
 // --- aria2c Fast Multi-Connection Engine ---
+// Supports BOTH direct HTTP/HTTPS/FTP/magnet URLs AND Telegram links/JSON files
+// via tdl's own ephemeral localhost HTTP range-streaming server (dl.StartServe).
 
 type aria2Engine struct{}
 
-func (e *aria2Engine) ID() string          { return "aria2c" }
-func (e *aria2Engine) Name() string        { return "aria2c Accelerator" }
-func (e *aria2Engine) Description() string { return "Multi-connection accelerator for HTTP/HTTPS/FTP & magnet links" }
+func (e *aria2Engine) ID() string   { return "aria2c" }
+func (e *aria2Engine) Name() string { return "aria2c Accelerator" }
+func (e *aria2Engine) Description() string {
+	return "Multi-connection accelerator for HTTP/HTTPS/magnet & Telegram (via tdl range serve)"
+}
 func (e *aria2Engine) ResolveBinary() (string, string, bool) {
 	return lookupBinary("aria2c")
 }
 
+// CanHandle returns true for direct URLs AND Telegram links/JSON (served via tdl --serve).
 func (e *aria2Engine) CanHandle(job *DownloadJob) bool {
-	if len(job.Files) > 0 || len(job.URLs) == 0 {
-		return false
-	}
-	for _, u := range job.URLs {
-		lu := strings.ToLower(strings.TrimSpace(u))
-		if strings.Contains(lu, "t.me/") || strings.Contains(lu, "telegram.me/") {
-			return false
-		}
-		if strings.HasPrefix(lu, "http://") || strings.HasPrefix(lu, "https://") ||
-			strings.HasPrefix(lu, "ftp://") || strings.HasPrefix(lu, "magnet:") {
-			continue
-		}
-		return false
-	}
-	return true
+	return job != nil && (len(job.URLs) > 0 || len(job.Files) > 0)
 }
 
-var aria2ProgressRe = regexp.MustCompile(`([0-9.]+)([KMGT]?i?B)/([0-9.]+)([KMGT]?i?B)`)
+var (
+	aria2HumanRe = regexp.MustCompile(`([0-9.]+)([KMGT]?i?B)/([0-9.]+)([KMGT]?i?B)`)
+	aria2RawRe   = regexp.MustCompile(`\s(\d+)B/(\d+)B`)
+)
 
 func parseSizeToken(val, unit string) int64 {
 	f, err := strconv.ParseFloat(val, 64)
@@ -232,14 +245,25 @@ func parseSizeToken(val, unit string) int64 {
 	return int64(f * mult)
 }
 
-func (e *aria2Engine) Run(ctx context.Context, mgr *Manager, job *DownloadJob, _ bool, obs dl.ProgressObserver) error {
-	bin, _, ok := e.ResolveBinary()
-	if !ok {
-		return fmt.Errorf("aria2c binary not installed")
+func parseAria2ProgressLine(line string) (downloaded, total int64, ok bool) {
+	if m := aria2HumanRe.FindStringSubmatch(line); len(m) == 5 {
+		dlBytes := parseSizeToken(m[1], m[2])
+		totBytes := parseSizeToken(m[3], m[4])
+		if totBytes > 0 {
+			return dlBytes, totBytes, true
+		}
 	}
+	if m := aria2RawRe.FindStringSubmatch(line); len(m) == 3 {
+		dlBytes, err1 := strconv.ParseInt(m[1], 10, 64)
+		totBytes, err2 := strconv.ParseInt(m[2], 10, 64)
+		if err1 == nil && err2 == nil && totBytes > 0 {
+			return dlBytes, totBytes, true
+		}
+	}
+	return 0, 0, false
+}
 
-	s := mgr.GetSettings()
-	threads := job.Threads
+func buildAria2Args(dir string, threads int, proxy, extraArgs, outName, targetURL string, isLocalServe bool) []string {
 	if threads <= 0 {
 		threads = 8
 	}
@@ -247,61 +271,162 @@ func (e *aria2Engine) Run(ctx context.Context, mgr *Manager, job *DownloadJob, _
 		threads = 16
 	}
 
-	obs.OnTotal(len(job.URLs))
+	args := []string{
+		"--dir=" + dir,
+		"--continue=true",
+		"--file-allocation=none",
+		"--auto-file-renaming=false",
+		"--allow-overwrite=false",
+		"--summary-interval=1",
+		"--console-log-level=warn",
+		"--max-tries=5",
+		"--retry-wait=2",
+		"--timeout=30",
+		"--connect-timeout=15",
+		fmt.Sprintf("--max-connection-per-server=%d", threads),
+		fmt.Sprintf("--split=%d", threads),
+		"--min-split-size=1M",
+	}
+	if outName != "" {
+		args = append(args, "--out="+outName)
+	} else {
+		args = append(args, "--content-disposition-default-utf8=true")
+	}
+	// Never route localhost tdl --serve traffic through the user's external proxy!
+	if !isLocalServe && strings.TrimSpace(proxy) != "" {
+		args = append(args, "--all-proxy="+strings.TrimSpace(proxy))
+	}
+	if strings.TrimSpace(extraArgs) != "" {
+		args = append(args, strings.Fields(extraArgs)...)
+	}
+	args = append(args, targetURL)
+	return args
+}
 
-	for idx, u := range job.URLs {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		obs.OnAdd(idx, u, 0)
+func runAria2Single(
+	ctx context.Context,
+	bin string,
+	args []string,
+	idx int,
+	label string,
+	obs dl.ProgressObserver,
+) error {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	cmd.Stderr = cmd.Stdout
 
-		args := []string{
-			"--dir=" + job.Dir,
-			"--continue=true",
-			"--auto-file-renaming=false",
-			"--allow-overwrite=false",
-			"--summary-interval=1",
-			"--console-log-level=warn",
-			fmt.Sprintf("--max-connection-per-server=%d", threads),
-			fmt.Sprintf("--split=%d", threads),
-			"--min-split-size=1M",
-		}
-		if s.Proxy != "" {
-			args = append(args, "--all-proxy="+s.Proxy)
-		}
-		if strings.TrimSpace(s.Aria2Args) != "" {
-			args = append(args, strings.Fields(s.Aria2Args)...)
-		}
-		args = append(args, u)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
 
-		cmd := exec.CommandContext(ctx, bin, args...)
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			obs.OnDone(idx, u, err)
-			return err
+	scanner := bufio.NewScanner(stdout)
+	for scanner.Scan() {
+		if dlBytes, totBytes, ok := parseAria2ProgressLine(scanner.Text()); ok {
+			obs.OnProgress(idx, dlBytes, totBytes)
 		}
-		cmd.Stderr = cmd.Stdout
+	}
 
-		if err := cmd.Start(); err != nil {
-			obs.OnDone(idx, u, err)
-			return err
+	if err := cmd.Wait(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if m := aria2ProgressRe.FindStringSubmatch(line); len(m) == 5 {
-				dlBytes := parseSizeToken(m[1], m[2])
-				totBytes := parseSizeToken(m[3], m[4])
-				obs.OnProgress(idx, dlBytes, totBytes)
-			}
-		}
-
-		if err := cmd.Wait(); err != nil {
-			obs.OnDone(idx, u, err)
-			return err
-		}
-		obs.OnDone(idx, u, nil)
+		return fmt.Errorf("aria2c failed for %s: %w", label, err)
 	}
 	return nil
+}
+
+func runAria2Batch(
+	ctx context.Context,
+	bin string,
+	job *DownloadJob,
+	settings Settings,
+	urls []string,
+	labels []string,
+	isLocalServe bool,
+	obs dl.ProgressObserver,
+) error {
+	if err := os.MkdirAll(job.Dir, 0o755); err != nil {
+		return fmt.Errorf("create download dir: %w", err)
+	}
+
+	limit := job.Limit
+	if limit <= 0 {
+		limit = 2
+	}
+	if limit > 16 {
+		limit = 16
+	}
+
+	obs.OnTotal(len(urls))
+
+	wg, wgCtx := errgroup.WithContext(ctx)
+	wg.SetLimit(limit)
+
+	for i, u := range urls {
+		idx := i
+		targetURL := u
+		label := u
+		if i < len(labels) && labels[i] != "" {
+			label = labels[i]
+		}
+		wg.Go(func() error {
+			if err := wgCtx.Err(); err != nil {
+				return err
+			}
+			obs.OnAdd(idx, label, 0)
+			args := buildAria2Args(job.Dir, job.Threads, settings.Proxy, settings.Aria2Args, "", targetURL, isLocalServe)
+			err := runAria2Single(wgCtx, bin, args, idx, label, obs)
+			obs.OnDone(idx, label, err)
+			return err
+		})
+	}
+
+	return wg.Wait()
+}
+
+func (e *aria2Engine) Run(ctx context.Context, mgr *Manager, job *DownloadJob, _ bool, obs dl.ProgressObserver) error {
+	bin, _, ok := e.ResolveBinary()
+	if !ok {
+		return fmt.Errorf("aria2c binary not installed")
+	}
+	s := mgr.GetSettings()
+
+	// Case 1: Direct HTTP/HTTPS/FTP/magnet URLs
+	if isDirectHTTPOrMagnetJob(job) {
+		return runAria2Batch(ctx, bin, job, s, job.URLs, job.URLs, false, obs)
+	}
+
+	// Case 2: Telegram URLs or exported JSON files — spin up tdl's own ephemeral HTTP range server
+	// and drive multi-connection parallel downloads with aria2c!
+	return mgr.runWithAuth(ctx, "", func(ctx context.Context, c *telegram.Client, kvd storage.Storage) error {
+		session, err := dl.StartServe(ctx, c, kvd, dl.Options{
+			Dir:      job.Dir,
+			URLs:     job.URLs,
+			Files:    job.Files,
+			Include:  job.Include,
+			Exclude:  job.Exclude,
+			Takeout:  job.Takeout,
+			Group:    job.Group,
+			PoolSize: job.PoolSize,
+		})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = session.Close() }()
+
+		urls := make([]string, 0, len(session.Items))
+		labels := make([]string, 0, len(session.Items))
+		for _, item := range session.Items {
+			urls = append(urls, item.URL)
+			labels = append(labels, fmt.Sprintf("%d_%d", item.DialogID, item.MessageID))
+		}
+		if len(urls) == 0 {
+			return fmt.Errorf("no downloadable Telegram messages found")
+		}
+
+		return runAria2Batch(ctx, bin, job, s, urls, labels, true, obs)
+	})
 }
